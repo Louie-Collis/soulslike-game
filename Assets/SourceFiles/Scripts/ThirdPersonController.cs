@@ -1,7 +1,5 @@
 ﻿ using UnityEngine;
-#if ENABLE_INPUT_SYSTEM 
 using UnityEngine.InputSystem;
-#endif
 
 /* Note: animations are called via the controller for both the character and capsule using animator null checks
  */
@@ -9,9 +7,9 @@ using UnityEngine.InputSystem;
 namespace StarterAssets
 {
     [RequireComponent(typeof(CharacterController))]
-#if ENABLE_INPUT_SYSTEM 
+
     [RequireComponent(typeof(PlayerInput))]
-#endif
+
     public class ThirdPersonController : MonoBehaviour
     {
         [Header("Player")]
@@ -28,20 +26,27 @@ namespace StarterAssets
         [Tooltip("Acceleration and deceleration")]
         public float SpeedChangeRate = 10.0f;
 
+        [Header("Dash")]
+        [Tooltip("Speed during dash")]
+        public float DashSpeed = 30.0f;
+
+        [Tooltip("Duration of the dash in seconds")]
+        public float DashDuration = 0.2f;
+
         public AudioClip LandingAudioClip;
         public AudioClip[] FootstepAudioClips;
         [Range(0, 1)] public float FootstepAudioVolume = 0.5f;
 
         [Space(10)]
         [Tooltip("The force the player can jump")]
-        public float JumpForce = 20f;
+        public float JumpForce = 30f;
 
         [Tooltip("The character uses its own gravity value. The engine default is -9.81f")]
         public float Gravity = -15.0f;
 
         [Space(10)]
         [Tooltip("Time required to pass before being able to jump again. Set to 0f to instantly jump again")]
-        public float JumpTimeout = 0.50f;
+        public float JumpTimeout = 1f;
 
         [Tooltip("Time required to pass before entering the fall state. Useful for walking down stairs")]
         public float FallTimeout = 0.15f;
@@ -75,6 +80,12 @@ namespace StarterAssets
         public Vector2  MouseLookSensitivity = new Vector2(7.5f, 5.0f);
         public Vector2  ControllerLookSensitivity = new Vector2(1.5f, 1.0f);
 
+        [Header("Acceleration")]
+        public AnimationCurve accelerationCurve;
+        public AnimationCurve dashCurve;
+        public AnimationCurve jumpCurve;
+        public AnimationCurve airJumpCurve;
+
         // cinemachine
         private float _cinemachineTargetYaw;
         private float _cinemachineTargetPitch;
@@ -86,7 +97,6 @@ namespace StarterAssets
         // Variable to indicate if we are resetting the camera 
         public bool IsRespawning { get; set; } = false;
 
-
         // player
         private float _speed;
         private float _animationBlend;
@@ -95,10 +105,26 @@ namespace StarterAssets
         private float _verticalVelocity;
         private float _terminalVelocity = 100.0f;
         private Vector3 _currentMoveDirection;
+        private float airJumps = 0f;
+        
+        private float _previousTargetRotation = 0f;
 
-        // timeout deltatime
-        private float _jumpTimeoutDelta;
-        private float _fallTimeoutDelta;
+        // movement
+        private bool _forceStop = false;
+        private float _accelerationProgress = 0f;
+        private float accelerationTime = 0.2f;
+
+        // dashing
+        private bool _isDashing = false;
+        private float dashTime = 1.5f;
+        private float dashProgress = 0f;
+        private float dashSpeed = 30f;
+
+        // jumping
+        private bool isJumping = false;
+        private float jumpTime = 0.4f;
+        private float airJumpTime = 0.5f;
+        private float jumpProgress = 0f;
 
         // animation IDs
         private int _animIDSpeed;
@@ -107,9 +133,8 @@ namespace StarterAssets
         private int _animIDFreeFall;
         private int _animIDMotionSpeed;
 
-#if ENABLE_INPUT_SYSTEM 
         private PlayerInput _playerInput;
-#endif
+        
         private Animator _animator;
         private CharacterController _controller;
         private StarterAssetsInputs _input;
@@ -123,22 +148,14 @@ namespace StarterAssets
         {
             get
             {
-#if ENABLE_INPUT_SYSTEM
                 return _playerInput.currentControlScheme == "KeyboardMouse";
-#else
-				return false;
-#endif
             }
         }
-
 
         private void Awake()
         {
             // get a reference to our main camera
-            if (_mainCamera == null)
-            {
-                _mainCamera = GameObject.FindGameObjectWithTag("MainCamera");
-            }
+            if (_mainCamera == null) _mainCamera = GameObject.FindGameObjectWithTag("MainCamera");
         }
 
         private void Start()
@@ -148,11 +165,7 @@ namespace StarterAssets
             _hasAnimator = TryGetComponent(out _animator);
             _controller = GetComponent<CharacterController>();
             _input = GetComponent<StarterAssetsInputs>();
-        #if ENABLE_INPUT_SYSTEM 
             _playerInput = GetComponent<PlayerInput>();
-        #else
-            Debug.LogError("Starter Assets package is missing dependencies. Please use Tools/Starter Assets/Reinstall Dependencies to fix it");
-        #endif
             
             AssignAnimationIDs();
 
@@ -160,9 +173,18 @@ namespace StarterAssets
             _cameraStartingPosition = CinemachineCameraTarget.transform.position;
             _cameraStartingRotation = CinemachineCameraTarget.transform.rotation;
 
-            // reset our timeouts on start
-            _jumpTimeoutDelta = JumpTimeout;
-            _fallTimeoutDelta = FallTimeout;
+            // initialize acceleration variables
+            _previousTargetRotation = transform.eulerAngles.y;
+
+            // set default acceleration curve if not set
+            if (accelerationCurve == null || accelerationCurve.length == 0)
+            {
+                accelerationCurve = new AnimationCurve();
+                accelerationCurve.AddKey(0f, 0f);
+                accelerationCurve.AddKey(0.4f, 0.05f); // slow start
+                accelerationCurve.AddKey(0.7f, 0.8f);  // fast acceleration
+                accelerationCurve.AddKey(1f, 1f);     // slow to max
+            }
         }
 
         private void Update()
@@ -200,6 +222,7 @@ namespace StarterAssets
                 float angle = Vector3.Angle(hit.normal, Vector3.up);
 
                 Grounded = angle < 50f;
+                airJumps = 0f;
             }
             else
             {
@@ -268,47 +291,76 @@ namespace StarterAssets
         {
             // set target speed based on move speed, sprint speed and if sprint is pressed
             float targetSpeed = _input.sprint ? SprintSpeed : MoveSpeed;
+            float inputMagnitude = 1f;
 
-            // a simplistic acceleration and deceleration designed to be easy to remove, replace, or iterate upon
+            Vector3 inputDirection = new Vector3(_input.move.x, 0.0f, _input.move.y).normalized;
 
-            // note: Vector2's == operator uses approximation so is not floating point error prone, and is cheaper than magnitude
-            // if there is no input, set the target speed to 0
-            if (_input.move == Vector2.zero) targetSpeed = 0.0f;
+            if (_input.dashPressed && !_isDashing && _speed > 0.1f) _isDashing = true;
 
-            // a reference to the players current horizontal velocity
-            float currentHorizontalSpeed = new Vector3(_controller.velocity.x, 0.0f, _controller.velocity.z).magnitude;
+            if (_input.move != Vector2.zero) _targetRotation = Mathf.Atan2(inputDirection.x, inputDirection.z) * Mathf.Rad2Deg + _mainCamera.transform.eulerAngles.y;
 
-            float speedOffset = 0.1f;
-            float inputMagnitude = _input.analogMovement ? _input.move.magnitude : 1f;
-            float speedChangeRate = Grounded ? SpeedChangeRate : SpeedChangeRate * 0.5f;
-
-            // accelerate or decelerate to target speed
-            if (currentHorizontalSpeed < targetSpeed - speedOffset ||
-                currentHorizontalSpeed > targetSpeed + speedOffset)
+            if (_isDashing)
             {
-                // creates curved result rather than a linear one giving a more organic speed change
-                // note T in Lerp is clamped, so we don't need to clamp our speed
-                _speed = Mathf.Lerp(currentHorizontalSpeed, targetSpeed * inputMagnitude, Time.deltaTime * SpeedChangeRate);
+                dashProgress += Time.deltaTime;
+                float dashPos = Mathf.Clamp01(dashProgress / dashTime);
+                float dashValue = dashCurve.Evaluate(dashPos);
+                _speed = (dashValue * dashSpeed) + (targetSpeed / 2);
 
-                // round speed to 3 decimal places
-                _speed = Mathf.Round(_speed * 1000f) / 1000f;
+                if (dashValue >= 0.98)
+                {
+                    _isDashing = false;
+                    dashProgress = 0f;
+                }
             }
             else
             {
-                _speed = targetSpeed;
+                float angleChange = Mathf.DeltaAngle(_targetRotation, _previousTargetRotation);
+                if (Mathf.Abs(angleChange) > 100f && _speed > 0.1f)
+                {
+                    _forceStop = true;
+                    _accelerationProgress = 0f;
+                }
+                else
+                {
+                    _forceStop = false;
+                }
+
+                if (_forceStop)
+                {
+                    accelerationTime = _input.sprint && _forceStop ? 0.8f : 0.3f;
+                    
+                    _speed = Mathf.Lerp(_speed, 0f, Time.deltaTime * SpeedChangeRate * 3f);
+                    if (_speed < 0.1f)
+                    {
+                        _speed = 0f;
+                        _forceStop = false;
+                    }
+                }
+                else if (_input.move == Vector2.zero)
+                {
+                    _speed = Mathf.Lerp(_speed, 0f, Time.deltaTime * SpeedChangeRate);
+                    _accelerationProgress = 0f;
+                }
+                else
+                {
+                    // accelerate using curve
+                    _accelerationProgress += Time.deltaTime;
+                    float t = Mathf.Clamp01(_accelerationProgress / accelerationTime);
+                    float curveValue = accelerationCurve.Evaluate(t);
+                    inputMagnitude = _input.analogMovement ? _input.move.magnitude : 1f;
+                    _speed = curveValue * targetSpeed * inputMagnitude;
+                }
             }
 
-            _animationBlend = Mathf.Lerp(_animationBlend, targetSpeed, Time.deltaTime * SpeedChangeRate);
+            _previousTargetRotation = _targetRotation;
+
+            _speed = Mathf.Round(_speed * 1000f) / 1000f;
+
+            _animationBlend = Mathf.Lerp(_animationBlend, _speed, Time.deltaTime * SpeedChangeRate);
             if (_animationBlend < 0.01f) _animationBlend = 0f;
 
-            // normalise input direction
-            Vector3 inputDirection = new Vector3(_input.move.x, 0.0f, _input.move.y).normalized;
-
-            // note: Vector2's != operator uses approximation so is not floating point error prone, and is cheaper than magnitude
-            // if there is a move input rotate player when the player is moving
-            if (_input.move != Vector2.zero)
+            if (_input.move != Vector2.zero && !_isDashing)
             {
-                _targetRotation = Mathf.Atan2(inputDirection.x, inputDirection.z) * Mathf.Rad2Deg + _mainCamera.transform.eulerAngles.y;
                 float rotation = Mathf.SmoothDampAngle(transform.eulerAngles.y, _targetRotation, ref _rotationVelocity, RotationSmoothTime);
 
                 // rotate to face input direction relative to camera position
@@ -343,9 +395,6 @@ namespace StarterAssets
         {
             if (Grounded)
             {
-                // reset the fall timeout timer
-                _fallTimeoutDelta = FallTimeout;
-
                 // update animator if using character
                 if (_hasAnimator)
                 {
@@ -355,45 +404,41 @@ namespace StarterAssets
 
                 // stop our velocity dropping infinitely when grounded
                 if (_verticalVelocity < 0.0f) _verticalVelocity = -2f;
-
-                // Jump
-                if (_input.jumpPressed && _jumpTimeoutDelta <= 0f)
-                {
-                    // the square root of H * -2 * G = how much velocity needed to reach desired height
-                    _verticalVelocity = Mathf.Sqrt(JumpForce * -1f * Gravity);
-
-                    // update animator if using character
-                    if (_hasAnimator) _animator.SetBool(_animIDJump, true);
-                }
-
-                // jump timeout
-                if (_jumpTimeoutDelta >= 0.0f) _jumpTimeoutDelta -= Time.deltaTime;
             }
             else
             {
-                // reset the jump timeout timer
-                _jumpTimeoutDelta = JumpTimeout;
-
-                // fall timeout
-                if (_fallTimeoutDelta >= 0.0f)
-                {
-                    _fallTimeoutDelta -= Time.deltaTime;
-                }
-                else
-                {
-                    // update animator if using character
-                    if (_hasAnimator) _animator.SetBool(_animIDFreeFall, true);
-                }
+                // update animator if using character
+                if (_hasAnimator) _animator.SetBool(_animIDFreeFall, true);
             }
 
-            if (_verticalVelocity > 0)
+            if ((Grounded || airJumps < 2) && _input.jumpPressed && !isJumping) 
             {
-                _verticalVelocity += _input.jumpHeld ? Gravity * Time.deltaTime * 3.5f : Gravity * Time.deltaTime * 3.5f * 1.5f;
+                isJumping = true;
+                if (!Grounded) airJumps += 1;
             }
-            else
+
+            if (isJumping)
             {
-                _verticalVelocity += Gravity * Time.deltaTime;
+                AnimationCurve thisJumpCurve = airJumps > 0 ? airJumpCurve : jumpCurve;
+                float thisJumpTime = airJumps > 0 ? airJumpTime : jumpTime;
+
+                jumpProgress += Time.deltaTime;
+                float jumpPos = Mathf.Clamp01(jumpProgress / thisJumpTime);
+                float jumpValue = thisJumpCurve.Evaluate(jumpPos);
+                _verticalVelocity = (jumpValue * JumpForce);
+
+                if (jumpProgress / jumpTime >= 0.99)
+                {
+                    isJumping = false;
+                    jumpProgress = 0f;
+                }
+                
+                if (_hasAnimator) _animator.SetBool(_animIDJump, true);
             }
+
+            if (!isJumping) _verticalVelocity += Gravity * Time.deltaTime;
+            if (_isDashing) _verticalVelocity = 0f;
+
             if (_verticalVelocity > _terminalVelocity) _verticalVelocity = _terminalVelocity;
         }
 

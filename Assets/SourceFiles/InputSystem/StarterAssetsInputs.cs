@@ -13,6 +13,7 @@ namespace StarterAssets
 		public bool jumpPressed;
 		public bool jumpHeld;
 		public bool sprint;
+		public bool dashPressed;
 
 		[Header("Movement Settings")]
 		public bool analogMovement;
@@ -25,11 +26,8 @@ namespace StarterAssets
 
 		private void LateUpdate()
 		{
-			Debug.Log("Pressed: " + jumpPressed);
-			Debug.Log("Last: " + _jumpWasHeldLastFrame);
-			Debug.Log("Held: " + jumpHeld);
-
 			jumpPressed = false;
+			dashPressed = false;
 		}
 
 		public void OnMove(InputAction.CallbackContext context)
@@ -61,6 +59,14 @@ namespace StarterAssets
 		public void OnSprint(InputAction.CallbackContext context)
 		{
 			sprint = context.ReadValueAsButton();
+		}
+
+		public void OnDash(InputAction.CallbackContext context)
+		{
+			if (context.started)
+			{
+				dashPressed = true;
+			}
 		}
 
 		private void Awake()
